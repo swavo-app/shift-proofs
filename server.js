@@ -321,7 +321,7 @@ textarea{min-height:84px;resize:vertical}
 .row2 > div{flex:1;min-width:150px}
 .lblock{border:1.5px solid #e2e8f0;border-radius:14px;padding:12px;margin-bottom:10px;background:#f8fafc}
 .lblock .lhead{display:flex;gap:8px;align-items:center}
-.lblock .lhead input{flex:1}
+.lblock .flab{font-size:12px;font-weight:700;color:#64748b;margin-bottom:4px}
 .lblock .del{flex:0 0 auto;background:#fee2e2;color:#991b1b;border:0;border-radius:10px;padding:10px 12px;
   font-weight:800;cursor:pointer;font-family:inherit}
 .lblock textarea{min-height:70px;margin-top:8px;font-size:14px}
@@ -676,11 +676,14 @@ function renderAdmin(key) {
     d.className = 'lblock';
     d.innerHTML =
       '<div class="lhead">' +
-        '<input class="lname" type="text" placeholder="اسم التيم / الليدر" value="' + esc(l.name || '') + '">' +
-        '<input class="llead" type="text" placeholder="اسم التيم ليدر نفسه (اختياري)" value="' + esc(l.lead_name || '') + '">' +
+        '<div style="flex:1"><div class="flab">التيم / الليدر</div>' +
+          '<input class="lname" type="text" placeholder="اسم التيم" value="' + esc(l.name || '') + '"></div>' +
+        '<div style="flex:1"><div class="flab">اسم التيم ليدر</div>' +
+          '<input class="llead" type="text" placeholder="اختياري" value="' + esc(l.lead_name || '') + '"></div>' +
         '<button class="del" type="button">حذف</button>' +
       '</div>' +
-      '<textarea class="lagents" placeholder="أسماء الإيجنتس، اسم في كل سطر">' +
+      '<div class="flab" style="margin-top:8px">أسماء الإيجنتس (اسم في كل سطر)</div>' +
+      '<textarea class="lagents" placeholder="اسم الإيجنت في كل سطر">' +
         esc((l.agents || []).map(function(a){ return a.name; }).join('\\n')) + '</textarea>';
     d.setAttribute('data-id', l.id || '');
     d.querySelector('.del').addEventListener('click', function(){ d.remove(); });
