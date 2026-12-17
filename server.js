@@ -7,7 +7,7 @@
  * Env vars:
  *   DATABASE_URL  - Postgres connection string (Neon)
  *   ADMIN_KEY     - secret key for the admin page (/admin?key=...)
- *   CLOSE_AT      - ISO timestamp when the public link closes (default: next Tuesday 17:00 Cairo)
+ *   CLOSE_AT      - fallback datetime for "once" mode (default 2026-12-22T17:00:00+02:00)
  *   PORT          - provided by the host
  */
 
@@ -17,9 +17,11 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
-const DEFAULT_CLOSE_AT = process.env.CLOSE_AT || '2026-12-22T17:00:00+02:00';
+const FALLBACK_CLOSE_AT = process.env.CLOSE_AT || '2026-12-22T17:00:00+02:00';
 const TZ = 'Africa/Cairo';
 const MAX_PER_IP_PER_HOUR = 25;
+const CLOSE_WEEKDAY = 2; // Tuesday
+const CLOSE_HOUR = 17;
 
 if (!process.env.DATABASE_URL) {
   console.error('FATAL: DATABASE_URL is not set');
@@ -49,10 +51,24 @@ async function initDb() {
     CREATE TABLE IF NOT EXISTS leaders (
       id serial PRIMARY KEY,
       name text NOT NULL UNIQUE,
+      lead_name text,
       active boolean NOT NULL DEFAULT true,
       created_at timestamptz NOT NULL DEFAULT now()
     );
   `);
+  await pool.query(`ALTER TABLE leaders ADD COLUMN IF NOT EXISTS lead_name text`);
+  await pool.query(`ALTER TABLE leaders ADD COLUMN IF NOT EXISTS sort int`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS agents (
+      id serial PRIMARY KEY,
+      leader_id integer NOT NULL REFERENCES leaders(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      active boolean NOT NULL DEFAULT true,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE (leader_id, name)
+    );
+  `);
+  await pool.query(`ALTER TABLE agents ADD COLUMN IF NOT EXISTS sort int`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS reqs (
       id serial PRIMARY KEY,
@@ -60,6 +76,7 @@ async function initDb() {
       emp_code text NOT NULL,
       leader_id integer,
       leader_name text,
+      role text,
       req_type text,
       details text,
       proof_mime text,
@@ -68,6 +85,7 @@ async function initDb() {
       ip text
     );
   `);
+  await pool.query(`ALTER TABLE reqs ADD COLUMN IF NOT EXISTS role text`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS settings (
       key text PRIMARY KEY,
@@ -75,11 +93,14 @@ async function initDb() {
     );
   `);
   await pool.query(
-    `INSERT INTO settings (key, value) VALUES ('close_at', $1), ('manual', 'auto')
+    `INSERT INTO settings (key, value) VALUES
+       ('close_mode', 'weekly'),
+       ('close_at', $1),
+       ('reopen_hours', '7')
      ON CONFLICT (key) DO NOTHING`,
-    [DEFAULT_CLOSE_AT]
+    [FALLBACK_CLOSE_AT]
   );
-  const { rows } = await pool.query('SELECT count(*)::int AS c FROM leaders');
+  const { rows } = await pool.query('SELECT count(*)::int AS c FROM leaders WHERE active = true');
   if (rows[0].c === 0) {
     const seed = ['تيم ١', 'تيم ٢', 'تيم ٣', 'تيم ٤'];
     for (const name of seed) {
@@ -90,24 +111,85 @@ async function initDb() {
 
 async function getSettings() {
   const { rows } = await pool.query('SELECT key, value FROM settings');
-  const out = { close_at: DEFAULT_CLOSE_AT, manual: 'auto' };
+  const out = { close_mode: 'weekly', close_at: FALLBACK_CLOSE_AT, reopen_hours: '7' };
   for (const r of rows) out[r.key] = r.value;
   return out;
 }
 
-function isOpenNow(s) {
-  if (s.manual === 'open') return true;
-  if (s.manual === 'closed') return false;
-  const t = Date.parse(s.close_at);
-  if (isNaN(t)) return true;
-  return Date.now() < t;
+async function structure() {
+  const { rows: leaders } = await pool.query(
+    'SELECT id, name, lead_name FROM leaders WHERE active = true ORDER BY sort NULLS LAST, id ASC'
+  );
+  const { rows: agents } = await pool.query(
+    'SELECT id, leader_id, name FROM agents WHERE active = true ORDER BY sort NULLS LAST, name ASC'
+  );
+  return leaders.map((l) => ({
+    id: l.id,
+    name: l.name,
+    lead_name: l.lead_name || '',
+    agents: agents.filter((a) => a.leader_id === l.id).map((a) => ({ id: a.id, name: a.name }))
+  }));
 }
 
-async function activeLeaders() {
-  const { rows } = await pool.query(
-    'SELECT id, name FROM leaders WHERE active = true ORDER BY id ASC'
-  );
-  return rows;
+/* ----------------------------- cairo time ------------------------------- */
+
+function cairoParts(date) {
+  const f = new Intl.DateTimeFormat('en-US', {
+    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+  });
+  const o = {};
+  for (const p of f.formatToParts(date)) {
+    if (p.type !== 'literal') o[p.type] = parseInt(p.value, 10);
+  }
+  return { y: o.year, m: o.month, d: o.day, h: o.hour % 24, mi: o.minute };
+}
+
+// UTC instant for a Cairo wall-clock time
+function cairoToUtc(y, m, d, h, mi) {
+  let ts = Date.UTC(y, m - 1, d, h, mi, 0);
+  for (let i = 0; i < 3; i++) {
+    const p = cairoParts(new Date(ts));
+    const want = Date.UTC(y, m - 1, d, h, mi, 0);
+    const got = Date.UTC(p.y, p.m - 1, p.d, p.h, p.mi, 0);
+    const diff = got - want;
+    if (diff === 0) break;
+    ts -= diff;
+  }
+  return ts;
+}
+
+// most recent Tuesday 17:00 Cairo at or before `now`
+function lastCloseInstant(now) {
+  const p = cairoParts(new Date(now));
+  const dow = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay();
+  let back = (dow - CLOSE_WEEKDAY + 7) % 7;
+  let cand = cairoToUtc(p.y, p.m, p.d - back, CLOSE_HOUR, 0);
+  if (cand > now) cand = cairoToUtc(p.y, p.m, p.d - back - 7, CLOSE_HOUR, 0);
+  return cand;
+}
+
+function computeState(settings, now) {
+  now = now || Date.now();
+  const mode = settings.close_mode || 'weekly';
+  if (mode === 'open') {
+    return { open: true, mode, nextClose: null, reopenAt: null };
+  }
+  if (mode === 'closed') {
+    return { open: false, mode, nextClose: null, reopenAt: null };
+  }
+  if (mode === 'once') {
+    const t = Date.parse(settings.close_at);
+    if (isNaN(t)) return { open: true, mode, nextClose: null, reopenAt: null };
+    return { open: now < t, mode, nextClose: t, reopenAt: null };
+  }
+  // weekly
+  const reopenHours = Math.max(0, Math.min(168, parseInt(settings.reopen_hours, 10) || 0));
+  const last = lastCloseInstant(now);
+  const reopenAt = last + reopenHours * 3600 * 1000;
+  const open = now >= reopenAt;
+  const nextClose = open ? last + 7 * 24 * 3600 * 1000 : null;
+  return { open, mode, nextClose, reopenAt: open ? null : reopenAt };
 }
 
 /* -------------------------------- helpers -------------------------------- */
@@ -119,7 +201,7 @@ function arDate(iso) {
       hour: '2-digit', minute: '2-digit'
     }).format(new Date(iso));
   } catch (e) {
-    return iso;
+    return String(iso);
   }
 }
 
@@ -129,7 +211,7 @@ function arShort(iso) {
       timeZone: TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
     }).format(new Date(iso));
   } catch (e) {
-    return iso;
+    return String(iso);
   }
 }
 
@@ -149,9 +231,7 @@ function keyOk(given) {
 
 function requireAdmin(req, res, next) {
   const given = req.query.key || req.get('x-admin-key') || '';
-  if (!keyOk(given)) {
-    return res.status(401).json({ error: 'unauthorized' });
-  }
+  if (!keyOk(given)) return res.status(401).json({ error: 'unauthorized' });
   next();
 }
 
@@ -185,8 +265,9 @@ body{font-family:"Segoe UI","Tahoma","Noto Kufi Arabic","Cairo",system-ui,-apple
 h1{font-size:20px;margin:0;color:#fff;font-weight:800}
 .sub{color:#cbd5e1;font-size:13px;margin:2px 0 0}
 h2{font-size:17px;margin:0 0 12px}
+h3{font-size:15px;margin:0 0 10px}
 label{display:block;font-size:14px;font-weight:700;margin:14px 0 6px;color:#1e293b}
-input[type=text],input[type=tel],select,textarea{width:100%;padding:13px 14px;border:1.5px solid #cbd5e1;
+input[type=text],input[type=tel],input[type=number],input[type=datetime-local],select,textarea{width:100%;padding:13px 14px;border:1.5px solid #cbd5e1;
   border-radius:12px;font-size:16px;font-family:inherit;background:#f8fafc;color:#0f172a;outline:none}
 input:focus,select:focus,textarea:focus{border-color:#2563eb;background:#fff;box-shadow:0 0 0 3px rgba(37,99,235,.15)}
 textarea{min-height:84px;resize:vertical}
@@ -202,6 +283,10 @@ textarea{min-height:84px;resize:vertical}
 .pill.warn{background:#fef3c7;color:#92400e}
 .pill.bad{background:#fee2e2;color:#991b1b}
 .pill.ok{background:#dcfce7;color:#166534}
+.roles{display:flex;gap:8px;margin-top:2px}
+.role{flex:1;text-align:center;padding:11px 8px;border-radius:12px;border:1.5px solid #cbd5e1;background:#f8fafc;
+  font-weight:800;font-size:14px;color:#475569;cursor:pointer;user-select:none}
+.role.on{background:#1d4ed8;border-color:#1d4ed8;color:#fff}
 .photo{border:2px dashed #cbd5e1;border-radius:14px;padding:14px;text-align:center;background:#f8fafc}
 .photo .row{display:flex;gap:10px;margin-top:10px}
 .photo .row label{flex:1;margin:0;display:block}
@@ -232,38 +317,59 @@ textarea{min-height:84px;resize:vertical}
 .req .thumb img{width:100%;max-height:230px;object-fit:cover;border-radius:12px;border:1px solid #e2e8f0}
 .empty{background:#fff;border-radius:16px;padding:26px;text-align:center;color:#64748b;font-size:14px}
 .settings{background:#fff;border-radius:16px;padding:16px;margin-bottom:16px}
-.settings h3{margin:0 0 10px;font-size:15px}
 .row2{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
 .row2 > div{flex:1;min-width:150px}
+.lblock{border:1.5px solid #e2e8f0;border-radius:14px;padding:12px;margin-bottom:10px;background:#f8fafc}
+.lblock .lhead{display:flex;gap:8px;align-items:center}
+.lblock .lhead input{flex:1}
+.lblock .del{flex:0 0 auto;background:#fee2e2;color:#991b1b;border:0;border-radius:10px;padding:10px 12px;
+  font-weight:800;cursor:pointer;font-family:inherit}
+.lblock textarea{min-height:70px;margin-top:8px;font-size:14px}
 `;
 
 /* ------------------------------ public page ------------------------------ */
 
-function renderForm(leaders, settings, open) {
-  const opts = leaders
-    .map((l) => '<option value="' + l.id + '">' + esc(l.name) + '</option>')
-    .join('');
-  const closedBlock = open ? '' : `
+function renderForm(leaders, state, settings) {
+  const open = state.open;
+  let when = '';
+  if (state.mode === 'weekly') {
+    when = state.nextClose
+      ? 'يقفل: ' + arDate(state.nextClose)
+      : 'مقفول لحد ' + arDate(state.reopenAt);
+  } else if (state.mode === 'once') {
+    when = state.nextClose ? 'يقفل: ' + arDate(state.nextClose) : '';
+  }
+
+  const closedBlock = `
     <div class="card" style="text-align:center">
       <div class="pill bad">اللينك مقفول</div>
       <h2 style="margin-top:14px">الوقت خلص</h2>
       <p style="color:#475569;font-size:14px;margin:0">
-        اللينك ده كان مفتوح لاستقبال الطلبات وإثباتاتها، ومقفول دلوقتي.<br>
-        لو محتاج تبعت طلب، كلم الليدر بتاعك.
+        اللينك ده بيقفل يوم التلات الساعة ٥ العصر، ويرجع يفتح تاني لوحده.<br>
+        ${state.reopenAt ? 'هيفتح تاني: ' + esc(arDate(state.reopenAt)) : 'لو محتاج تبعت طلب، كلم الليدر بتاعك.'}
       </p>
     </div>`;
 
-  const formBlock = open ? `
+  const formBlock = `
     <div class="card">
       <h2>بيانات الطلب</h2>
-      <label for="name">اسمك</label>
-      <input id="name" type="text" placeholder="الاسم بالكامل" autocomplete="name">
+
+      <label for="leader">الليدر / الفريق</label>
+      <select id="leader"><option value="">اختار الليدر</option></select>
+
+      <label>الصفة</label>
+      <div class="roles">
+        <div class="role on" id="rAgent" data-role="agent">إيجنت</div>
+        <div class="role" id="rLeader" data-role="leader">تيم ليدر</div>
+      </div>
+
+      <div id="nameWrap">
+        <label for="name">اسمك</label>
+        <input id="name" type="text" placeholder="الاسم بالكامل" autocomplete="name">
+      </div>
 
       <label for="code">كود الموظف</label>
       <input id="code" type="tel" inputmode="numeric" placeholder="مثال: 12345" autocomplete="off">
-
-      <label for="leader">الليدر / الفريق</label>
-      <select id="leader"><option value="">اختار الليدر</option>${opts}</select>
 
       <label for="type">نوع الطلب</label>
       <select id="type">
@@ -295,7 +401,9 @@ function renderForm(leaders, settings, open) {
       <div id="err" class="err"></div>
       <button id="send" class="btn" type="button">ارفع الطلب</button>
       <div class="hint" style="text-align:center">الطلب بيظهر لأحمد ولليدر على طول بعد الرفع</div>
-    </div>` : closedBlock;
+    </div>`;
+
+  const body = open ? formBlock : closedBlock;
 
   return `<!doctype html>
 <html lang="ar" dir="rtl">
@@ -317,22 +425,22 @@ function renderForm(leaders, settings, open) {
   </div>
   <div style="text-align:center;margin-bottom:14px">
     <span class="pill ${open ? '' : 'bad'}">${open ? 'مفتوح لاستقبال الطلبات' : 'مقفول'}</span>
-    <span class="pill warn">يقفل: ${esc(arDate(settings.close_at))}</span>
-    ${open ? '<div id="cd" class="hint" style="color:#cbd5e1"></div>' : ''}
+    ${when ? '<span class="pill warn">' + esc(when) + '</span>' : ''}
+    ${open && state.nextClose ? '<div id="cd" class="hint" style="color:#cbd5e1"></div>' : ''}
   </div>
-  <div id="stage">${formBlock}</div>
+  <div id="stage">${body}</div>
   <div class="foot">تطوير <b>أحمد مسعد</b> — كل الحقوق محفوظة &copy; 2026</div>
 </div>
 <div class="wm">أحمد مسعد &copy; 2026</div>
 <script>
 (function(){
-  var closeAt = ${JSON.stringify(settings.close_at)};
+  var LEADERS = ${JSON.stringify(leaders).replace(/</g, '\\u003c')};
+  var nextClose = ${state.nextClose ? state.nextClose : 'null'};
   var cd = document.getElementById('cd');
   function tick(){
-    if(!cd) return;
-    var t = Date.parse(closeAt) - Date.now();
-    if(isNaN(t)) { cd.textContent=''; return; }
-    if(t <= 0){ cd.textContent='اللينك اتقفل'; return; }
+    if(!cd || !nextClose) return;
+    var t = nextClose - Date.now();
+    if(t <= 0){ cd.textContent='اللينك بيقفل دلوقتي'; return; }
     var d = Math.floor(t/86400000), h = Math.floor(t%86400000/3600000), m = Math.floor(t%3600000/60000);
     cd.textContent = 'باقي ' + (d>0 ? d + ' يوم و ' : '') + h + ' ساعة و ' + m + ' دقيقة';
   }
@@ -340,7 +448,70 @@ function renderForm(leaders, settings, open) {
 
   var send = document.getElementById('send');
   if(!send) return;
-  var img = null, preview = document.getElementById('preview'), phint = document.getElementById('phint'), err = document.getElementById('err');
+
+  var role = 'agent';
+  var leaderSel = document.getElementById('leader');
+  var nameWrap = document.getElementById('nameWrap');
+  var err = document.getElementById('err');
+
+  LEADERS.forEach(function(l){
+    var o = document.createElement('option');
+    o.value = String(l.id);
+    o.textContent = l.name;
+    leaderSel.appendChild(o);
+  });
+
+  function currentLeader(){
+    var id = leaderSel.value;
+    for(var i=0;i<LEADERS.length;i++){ if(String(LEADERS[i].id) === id) return LEADERS[i]; }
+    return null;
+  }
+
+  function renderName(){
+    var l = currentLeader();
+    nameWrap.innerHTML = '';
+    var lab = document.createElement('label');
+    lab.setAttribute('for','name');
+    lab.textContent = role === 'leader' ? 'اسمك (تيم ليدر)' : 'اسمك';
+    nameWrap.appendChild(lab);
+    if(role === 'agent' && l && l.agents && l.agents.length){
+      var sel = document.createElement('select');
+      sel.id = 'name';
+      var o0 = document.createElement('option');
+      o0.value = '';
+      o0.textContent = 'اختار اسمك';
+      sel.appendChild(o0);
+      l.agents.forEach(function(a){
+        var o = document.createElement('option');
+        o.value = a.name;
+        o.textContent = a.name;
+        sel.appendChild(o);
+      });
+      nameWrap.appendChild(sel);
+    } else {
+      var inp = document.createElement('input');
+      inp.id = 'name';
+      inp.type = 'text';
+      inp.autocomplete = 'name';
+      inp.placeholder = 'الاسم بالكامل';
+      if(role === 'leader' && l && l.lead_name) inp.value = l.lead_name;
+      nameWrap.appendChild(inp);
+    }
+  }
+
+  function setRole(r){
+    role = r;
+    document.getElementById('rAgent').classList.toggle('on', r === 'agent');
+    document.getElementById('rLeader').classList.toggle('on', r === 'leader');
+    renderName();
+  }
+
+  document.getElementById('rAgent').addEventListener('click', function(){ setRole('agent'); });
+  document.getElementById('rLeader').addEventListener('click', function(){ setRole('leader'); });
+  leaderSel.addEventListener('change', renderName);
+  renderName();
+
+  var img = null, preview = document.getElementById('preview'), phint = document.getElementById('phint');
 
   function shrink(file){
     return new Promise(function(res, rej){
@@ -384,9 +555,10 @@ function renderForm(leaders, settings, open) {
 
   send.addEventListener('click', function(){
     err.style.display = 'none';
-    var name = document.getElementById('name').value.trim();
+    var nameEl = document.getElementById('name');
+    var name = nameEl ? String(nameEl.value || '').trim() : '';
     var code = document.getElementById('code').value.trim();
-    var leader = document.getElementById('leader').value;
+    var leader = leaderSel.value;
     var type = document.getElementById('type').value;
     var details = document.getElementById('details').value.trim();
     if(name.length < 3) return showErr('اكتب اسمك');
@@ -396,7 +568,7 @@ function renderForm(leaders, settings, open) {
     send.disabled = true; send.textContent = 'بنرفع...';
     fetch('/api/submit', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name:name, code:code, leaderId:leader, type:type, details:details, image:img})
+      body: JSON.stringify({name:name, code:code, leaderId:leader, role:role, type:type, details:details, image:img})
     }).then(function(r){ return r.json().then(function(j){ return {ok:r.ok, j:j}; }); })
       .then(function(res){
         if(!res.ok){ throw new Error(res.j && res.j.error || 'حصلت مشكلة'); }
@@ -441,30 +613,40 @@ function renderAdmin(key) {
   </div>
 
   <div class="settings">
-    <h3>الإعدادات</h3>
+    <h3>القفل</h3>
     <div class="row2">
       <div>
-        <label style="margin-top:0">اللينك يقفل امتى</label>
-        <input id="closeAt" type="datetime-local">
-      </div>
-      <div>
-        <label style="margin-top:0">حالة اللينك</label>
-        <select id="manual">
-          <option value="auto">تلقائي (يقفل في الميعاد)</option>
+        <label style="margin-top:0">نظام القفل</label>
+        <select id="mode">
+          <option value="weekly">كل تلات ٥ العصر (أسبوعي)</option>
+          <option value="once">مرة واحدة في تاريخ محدد</option>
           <option value="open">مفتوح دايمًا</option>
           <option value="closed">مقفول دلوقتي</option>
         </select>
       </div>
+      <div>
+        <label style="margin-top:0">تاريخ القفل (لو «مرة واحدة»)</label>
+        <input id="closeAt" type="datetime-local">
+      </div>
+      <div>
+        <label style="margin-top:0">يفتح تاني بعد (ساعات)</label>
+        <input id="reopen" type="number" min="0" max="168" step="1">
+      </div>
       <div style="flex:0 0 auto"><button id="saveSet" class="btn small" type="button">حفظ</button></div>
     </div>
-    <label for="leadersBox">أسماء الليدرز (اسم في كل سطر)</label>
-    <textarea id="leadersBox" style="min-height:96px"></textarea>
-    <div class="row2" style="margin-top:10px">
+    <div id="msg" class="hint"></div>
+  </div>
+
+  <div class="settings">
+    <h3>الليدرز والإيجنتس</h3>
+    <div id="leaders"></div>
+    <div class="row2" style="margin-top:8px">
+      <div style="flex:0 0 auto"><button id="addLeader" class="btn small ghost" type="button">+ إضافة ليدر</button></div>
       <div style="flex:0 0 auto"><button id="saveLeaders" class="btn small" type="button">حفظ الأسماء</button></div>
       <div style="flex:0 0 auto"><a id="csv" class="btn small ghost" href="#">تنزيل Excel (CSV)</a></div>
       <div style="flex:0 0 auto"><button id="reload" class="btn small ghost" type="button">تحديث</button></div>
     </div>
-    <div id="msg" class="hint"></div>
+    <div id="msg2" class="hint"></div>
   </div>
 
   <div id="status" style="text-align:center;margin-bottom:10px"></div>
@@ -486,23 +668,44 @@ function renderAdmin(key) {
     var d = new Date(iso);
     if(isNaN(d)) return '';
     var pad = function(n){ return (n<10?'0':'')+n; };
-    var s = d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());
-    return s;
+    return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());
+  }
+
+  function leaderBlock(l){
+    var d = document.createElement('div');
+    d.className = 'lblock';
+    d.innerHTML =
+      '<div class="lhead">' +
+        '<input class="lname" type="text" placeholder="اسم التيم / الليدر" value="' + esc(l.name || '') + '">' +
+        '<input class="llead" type="text" placeholder="اسم التيم ليدر نفسه (اختياري)" value="' + esc(l.lead_name || '') + '">' +
+        '<button class="del" type="button">حذف</button>' +
+      '</div>' +
+      '<textarea class="lagents" placeholder="أسماء الإيجنتس، اسم في كل سطر">' +
+        esc((l.agents || []).map(function(a){ return a.name; }).join('\\n')) + '</textarea>';
+    d.setAttribute('data-id', l.id || '');
+    d.querySelector('.del').addEventListener('click', function(){ d.remove(); });
+    return d;
+  }
+
+  function renderLeaders(){
+    var box = document.getElementById('leaders');
+    box.innerHTML = '';
+    data.leaders.forEach(function(l){ box.appendChild(leaderBlock(l)); });
   }
 
   function load(){
     fetch(q('/api/admin/data')).then(function(r){ return r.json(); }).then(function(j){
       if(j.error){ document.getElementById('list').innerHTML = '<div class="empty">مش مسموح: المفتاح غلط</div>'; return; }
       data = j;
+      document.getElementById('mode').value = j.settings.close_mode;
       document.getElementById('closeAt').value = toLocalInput(j.settings.close_at);
-      document.getElementById('manual').value = j.settings.manual;
-      document.getElementById('leadersBox').value = j.leaders.map(function(l){ return l.name; }).join('\\n');
+      document.getElementById('reopen').value = j.settings.reopen_hours;
       document.getElementById('csv').href = q('/api/admin/export');
       var st = document.getElementById('status');
-      st.innerHTML = (j.open ? '<span class="pill ok">اللينك مفتوح</span> ' : '<span class="pill bad">اللينك مقفول</span> ') +
-        '<span class="pill warn">' + esc(j.closeAtText) + '</span> ' +
+      st.innerHTML = (j.state.open ? '<span class="pill ok">اللينك مفتوح</span> ' : '<span class="pill bad">اللينك مقفول</span> ') +
+        '<span class="pill warn">' + esc(j.stateText) + '</span> ' +
         '<span class="pill">' + j.total + ' طلب</span>';
-      renderTabs(); renderList();
+      renderLeaders(); renderTabs(); renderList();
     });
   }
 
@@ -526,7 +729,8 @@ function renderAdmin(key) {
     var el = document.getElementById('list');
     if(!rows.length){ el.innerHTML = '<div class="empty">مفيش طلبات هنا لسه</div>'; return; }
     el.innerHTML = rows.map(function(r){
-      return '<div class="req"><div class="hd"><div><div class="nm">' + esc(r.agent_name) + '</div>' +
+      var roleTag = r.role === 'leader' ? '<span class="pill warn" style="margin-inline-start:6px">تيم ليدر</span>' : '';
+      return '<div class="req"><div class="hd"><div><div class="nm">' + esc(r.agent_name) + roleTag + '</div>' +
         '<div class="meta">كود ' + esc(r.emp_code) + ' &middot; ' + esc(r.leader_name || '-') + '</div></div>' +
         '<div style="text-align:left"><span class="pill">' + esc(r.req_type || '') + '</span>' +
         '<div class="meta" style="margin-top:6px">' + esc(r.created_at_text) + '</div></div></div>' +
@@ -538,23 +742,39 @@ function renderAdmin(key) {
   }
 
   document.getElementById('reload').addEventListener('click', load);
+  document.getElementById('addLeader').addEventListener('click', function(){
+    document.getElementById('leaders').appendChild(leaderBlock({ name:'', lead_name:'', agents:[] }));
+  });
 
   document.getElementById('saveSet').addEventListener('click', function(){
     var v = document.getElementById('closeAt').value;
     var iso = v ? new Date(v).toISOString() : '';
     fetch(q('/api/admin/settings'), {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({closeAt: iso, manual: document.getElementById('manual').value})})
-      .then(function(r){ return r.json(); }).then(function(){
+      body: JSON.stringify({
+        closeAt: iso,
+        mode: document.getElementById('mode').value,
+        reopenHours: document.getElementById('reopen').value
+      })}).then(function(r){ return r.json(); }).then(function(){
         document.getElementById('msg').textContent = 'اتحفظ';
         load();
       });
   });
 
   document.getElementById('saveLeaders').addEventListener('click', function(){
-    var txt = document.getElementById('leadersBox').value;
-    fetch(q('/api/admin/leaders'), {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({names: txt})}).then(function(r){ return r.json(); }).then(function(){
-      document.getElementById('msg').textContent = 'أسماء الليدرز اتحدثت';
+    var leaders = [];
+    Array.prototype.forEach.call(document.querySelectorAll('#leaders .lblock'), function(b){
+      var name = b.querySelector('.lname').value.trim();
+      if(!name) return;
+      leaders.push({
+        id: b.getAttribute('data-id') || null,
+        name: name,
+        lead_name: b.querySelector('.llead').value.trim(),
+        agents: b.querySelector('.lagents').value.split('\\n').map(function(s){ return s.trim(); }).filter(Boolean)
+      });
+    });
+    fetch(q('/api/admin/structure'), {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ leaders: leaders })}).then(function(r){ return r.json(); }).then(function(j){
+      document.getElementById('msg2').textContent = j.ok ? 'الأسماء اتحدثت' : ('مشكلة: ' + (j.error || ''));
       load();
     });
   });
@@ -570,9 +790,10 @@ function renderAdmin(key) {
 
 app.get('/', async (req, res) => {
   try {
-    const [leaders, settings] = await Promise.all([activeLeaders(), getSettings()]);
+    const [leaders, settings] = await Promise.all([structure(), getSettings()]);
+    const state = computeState(settings);
     res.set('Cache-Control', 'no-store');
-    res.send(renderForm(leaders, settings, isOpenNow(settings)));
+    res.send(renderForm(leaders, state, settings));
   } catch (e) {
     console.error(e);
     res.status(500).send('حصلت مشكلة في تحميل الصفحة');
@@ -581,8 +802,13 @@ app.get('/', async (req, res) => {
 
 app.get('/api/state', async (req, res) => {
   try {
-    const [leaders, settings] = await Promise.all([activeLeaders(), getSettings()]);
-    res.json({ open: isOpenNow(settings), closeAt: settings.close_at, leaders });
+    const [leaders, settings] = await Promise.all([structure(), getSettings()]);
+    const state = computeState(settings);
+    res.json({
+      open: state.open, mode: state.mode,
+      nextClose: state.nextClose, reopenAt: state.reopenAt,
+      leaders
+    });
   } catch (e) {
     res.status(500).json({ error: 'db' });
   }
@@ -591,18 +817,18 @@ app.get('/api/state', async (req, res) => {
 app.post('/api/submit', async (req, res) => {
   try {
     const settings = await getSettings();
-    if (!isOpenNow(settings)) {
+    if (!computeState(settings).open) {
       return res.status(403).json({ error: 'اللينك مقفول، مش بنقدر نستقبل طلبات دلوقتي' });
     }
     const ip = (req.headers['x-forwarded-for'] || req.ip || '').toString().split(',')[0].trim();
-    if (rateLimited(ip)) {
-      return res.status(429).json({ error: 'حاول تاني بعد شوية' });
-    }
+    if (rateLimited(ip)) return res.status(429).json({ error: 'حاول تاني بعد شوية' });
+
     const b = req.body || {};
     const name = String(b.name || '').trim().slice(0, 80);
     const code = String(b.code || '').trim().slice(0, 40);
     const details = String(b.details || '').trim().slice(0, 500);
     const type = String(b.type || 'أخرى').trim().slice(0, 60);
+    const role = b.role === 'leader' ? 'leader' : 'agent';
     const leaderId = parseInt(b.leaderId, 10);
 
     if (name.length < 3) return res.status(400).json({ error: 'اكتب اسمك' });
@@ -620,9 +846,9 @@ app.post('/api/submit', async (req, res) => {
     if (buf.length > 8 * 1024 * 1024) return res.status(400).json({ error: 'الصورة كبيرة أوي' });
 
     const ins = await pool.query(
-      `INSERT INTO reqs (agent_name, emp_code, leader_id, leader_name, req_type, details, proof_mime, proof_data, ip)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-      [name, code, leaderId, lr.rows[0].name, type, details, m[1].toLowerCase(), buf, ip]
+      `INSERT INTO reqs (agent_name, emp_code, leader_id, leader_name, role, req_type, details, proof_mime, proof_data, ip)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+      [name, code, leaderId, lr.rows[0].name, role, type, details, m[1].toLowerCase(), buf, ip]
     );
     res.json({ ok: true, id: ins.rows[0].id, leader: lr.rows[0].name });
   } catch (e) {
@@ -643,27 +869,43 @@ app.get('/admin', (req, res) => {
 app.get('/api/admin/data', requireAdmin, async (req, res) => {
   try {
     const settings = await getSettings();
-    const leaders = await activeLeaders();
+    const state = computeState(settings);
+    const leaders = await structure();
     const { rows } = await pool.query(
-      `SELECT id, agent_name, emp_code, leader_id, leader_name, req_type, details, created_at,
+      `SELECT id, agent_name, emp_code, leader_id, leader_name, role, req_type, details, created_at,
               (proof_data IS NOT NULL) AS has_proof
        FROM reqs ORDER BY id DESC LIMIT 2000`
     );
     const counts = {};
     for (const r of rows) counts[r.leader_id] = (counts[r.leader_id] || 0) + 1;
+
+    let stateText = '';
+    if (state.mode === 'weekly') {
+      stateText = state.open
+        ? 'يقفل: ' + arDate(state.nextClose)
+        : 'مقفول لحد ' + arDate(state.reopenAt);
+    } else if (state.mode === 'once') {
+      stateText = state.nextClose ? 'يقفل: ' + arDate(state.nextClose) : '';
+    } else if (state.mode === 'open') {
+      stateText = 'مفتوح دايمًا';
+    } else {
+      stateText = 'مقفول يدويًا';
+    }
+
     res.json({
       leaders,
       counts,
       total: rows.length,
-      open: isOpenNow(settings),
-      closeAtText: 'يقفل: ' + arDate(settings.close_at),
-      settings: { close_at: settings.close_at, manual: settings.manual },
+      open: state.open,
+      stateText,
+      settings: { close_mode: state.mode, close_at: settings.close_at, reopen_hours: settings.reopen_hours },
       requests: rows.map((r) => ({
         id: r.id,
         agent_name: r.agent_name,
         emp_code: r.emp_code,
         leader_id: r.leader_id,
         leader_name: r.leader_name,
+        role: r.role,
         req_type: r.req_type,
         details: r.details,
         has_proof: r.has_proof,
@@ -691,46 +933,23 @@ app.get('/api/admin/proof/:id', requireAdmin, async (req, res) => {
 app.post('/api/admin/settings', requireAdmin, async (req, res) => {
   try {
     const b = req.body || {};
+    const set = async (k, v) => {
+      await pool.query(
+        `INSERT INTO settings (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [k, String(v)]
+      );
+    };
     if (b.closeAt) {
       const t = Date.parse(b.closeAt);
-      if (!isNaN(t)) {
-        await pool.query(
-          `INSERT INTO settings (key, value) VALUES ('close_at', $1)
-           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-          [new Date(t).toISOString()]
-        );
-      }
+      if (!isNaN(t)) await set('close_at', new Date(t).toISOString());
     }
-    if (b.manual && ['auto', 'open', 'closed'].indexOf(b.manual) !== -1) {
-      await pool.query(
-        `INSERT INTO settings (key, value) VALUES ('manual', $1)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-        [b.manual]
-      );
+    if (b.mode && ['weekly', 'once', 'open', 'closed'].indexOf(b.mode) !== -1) {
+      await set('close_mode', b.mode);
     }
-    res.json({ ok: true });
-  } catch (e) {
-    res.status(500).json({ error: 'db' });
-  }
-});
-
-app.post('/api/admin/leaders', requireAdmin, async (req, res) => {
-  try {
-    const raw = String((req.body || {}).names || '');
-    const names = raw.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 40);
-    if (!names.length) return res.status(400).json({ error: 'اكتب اسم واحد على الأقل' });
-    const existing = await activeLeaders();
-    for (const l of existing) {
-      if (names.indexOf(l.name) === -1) {
-        await pool.query('UPDATE leaders SET active = false WHERE id = $1', [l.id]);
-      }
-    }
-    for (const n of names) {
-      await pool.query(
-        `INSERT INTO leaders (name) VALUES ($1)
-         ON CONFLICT (name) DO UPDATE SET active = true`,
-        [n.slice(0, 80)]
-      );
+    if (b.reopenHours !== undefined && b.reopenHours !== '') {
+      const h = Math.max(0, Math.min(168, parseInt(b.reopenHours, 10) || 0));
+      await set('reopen_hours', h);
     }
     res.json({ ok: true });
   } catch (e) {
@@ -739,16 +958,82 @@ app.post('/api/admin/leaders', requireAdmin, async (req, res) => {
   }
 });
 
+app.post('/api/admin/structure', requireAdmin, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const list = Array.isArray((req.body || {}).leaders) ? req.body.leaders.slice(0, 60) : [];
+    const clean = list
+      .map((l) => ({
+        id: l && l.id ? parseInt(l.id, 10) : null,
+        name: String((l && l.name) || '').trim().slice(0, 80),
+        lead_name: String((l && l.lead_name) || '').trim().slice(0, 80),
+        agents: (Array.isArray(l && l.agents) ? l.agents : [])
+          .map((a) => String(a || '').trim().slice(0, 80))
+          .filter(Boolean)
+          .slice(0, 200)
+      }))
+      .filter((l) => l.name);
+
+    await client.query('BEGIN');
+    const keepIds = [];
+    for (let li = 0; li < clean.length; li++) {
+      const l = clean[li];
+      let id = l.id;
+      if (id) {
+        const r = await client.query(
+          'UPDATE leaders SET name = $1, lead_name = $2, active = true, sort = $4 WHERE id = $3 RETURNING id',
+          [l.name, l.lead_name, id, li]
+        );
+        if (!r.rows.length) id = null;
+      }
+      if (!id) {
+        const r = await client.query(
+          `INSERT INTO leaders (name, lead_name, active, sort) VALUES ($1, $2, true, $3)
+           ON CONFLICT (name) DO UPDATE SET lead_name = EXCLUDED.lead_name, active = true, sort = EXCLUDED.sort
+           RETURNING id`,
+          [l.name, l.lead_name, li]
+        );
+        id = r.rows[0].id;
+      }
+      keepIds.push(id);
+      // agents: deactivate removed, upsert current
+      await client.query(
+        'UPDATE agents SET active = false WHERE leader_id = $1 AND NOT (name = ANY($2::text[]))',
+        [id, l.agents.length ? l.agents : ['__none__']]
+      );
+      for (let ai = 0; ai < l.agents.length; ai++) {
+        await client.query(
+          `INSERT INTO agents (leader_id, name, active, sort) VALUES ($1, $2, true, $3)
+           ON CONFLICT (leader_id, name) DO UPDATE SET active = true, sort = EXCLUDED.sort`,
+          [id, l.agents[ai], ai]
+        );
+      }
+    }
+    if (keepIds.length) {
+      await client.query('UPDATE leaders SET active = false WHERE NOT (id = ANY($1::int[]))', [keepIds]);
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true, leaders: clean.length });
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (e2) {}
+    console.error(e);
+    res.status(500).json({ error: 'مش عارفين نحفظ الأسماء' });
+  } finally {
+    client.release();
+  }
+});
+
 app.get('/api/admin/export', requireAdmin, async (req, res) => {
   try {
     const { rows } = await pool.query(
-      `SELECT id, agent_name, emp_code, leader_name, req_type, details, created_at
+      `SELECT id, agent_name, emp_code, leader_name, role, req_type, details, created_at
        FROM reqs ORDER BY leader_name, id`
     );
-    const head = ['رقم', 'الاسم', 'الكود', 'الليدر', 'نوع الطلب', 'التفاصيل', 'الوقت'];
+    const head = ['رقم', 'الاسم', 'الكود', 'الليدر', 'الصفة', 'نوع الطلب', 'التفاصيل', 'الوقت'];
     const lines = [head.join(',')];
     for (const r of rows) {
-      const cells = [r.id, r.agent_name, r.emp_code, r.leader_name, r.req_type, r.details, arDate(r.created_at)];
+      const cells = [r.id, r.agent_name, r.emp_code, r.leader_name,
+        r.role === 'leader' ? 'تيم ليدر' : 'إيجنت', r.req_type, r.details, arDate(r.created_at)];
       lines.push(cells.map((c) => '"' + String(c == null ? '' : c).replace(/"/g, '""') + '"').join(','));
     }
     res.set('Content-Type', 'text/csv; charset=utf-8');
@@ -763,12 +1048,13 @@ app.get('/healthz', (req, res) => res.send('ok'));
 
 /* --------------------------------- start --------------------------------- */
 
-initDb()
-  .then(() => {
-    app.listen(PORT, () => console.log('listening on ' + PORT));
-  })
-  .catch((e) => {
-    console.error('DB init failed', e);
-    // still start so the host does not loop-restart silently; pages will error
-    app.listen(PORT, () => console.log('listening on ' + PORT + ' (db init failed)'));
-  });
+if (require.main === module) {
+  initDb()
+    .then(() => app.listen(PORT, () => console.log('listening on ' + PORT)))
+    .catch((e) => {
+      console.error('DB init failed', e);
+      app.listen(PORT, () => console.log('listening on ' + PORT + ' (db init failed)'));
+    });
+}
+
+module.exports = { computeState, cairoParts, cairoToUtc, lastCloseInstant };
