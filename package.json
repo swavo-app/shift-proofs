@@ -1,0 +1,17 @@
+{
+  "name": "shift-proofs",
+  "version": "1.0.0",
+  "private": true,
+  "description": "صفحة رفع طلبات وإثباتات الشيفتات - أحمد مسعد",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.11.5"
+  }
+}
