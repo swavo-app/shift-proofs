@@ -114,7 +114,7 @@ async function activeLeaders() {
 
 function arDate(iso) {
   try {
-    return new Intl.DateTimeFormat('ar-EG', {
+    return new Intl.DateTimeFormat('ar-EG-u-nu-latn', {
       timeZone: TZ, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
       hour: '2-digit', minute: '2-digit'
     }).format(new Date(iso));
@@ -125,7 +125,7 @@ function arDate(iso) {
 
 function arShort(iso) {
   try {
-    return new Intl.DateTimeFormat('ar-EG', {
+    return new Intl.DateTimeFormat('ar-EG-u-nu-latn', {
       timeZone: TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
     }).format(new Date(iso));
   } catch (e) {
