@@ -702,7 +702,7 @@ function renderAdmin(key) {
       document.getElementById('reopen').value = j.settings.reopen_hours;
       document.getElementById('csv').href = q('/api/admin/export');
       var st = document.getElementById('status');
-      st.innerHTML = (j.state.open ? '<span class="pill ok">اللينك مفتوح</span> ' : '<span class="pill bad">اللينك مقفول</span> ') +
+      st.innerHTML = (j.open ? '<span class="pill ok">اللينك مفتوح</span> ' : '<span class="pill bad">اللينك مقفول</span> ') +
         '<span class="pill warn">' + esc(j.stateText) + '</span> ' +
         '<span class="pill">' + j.total + ' طلب</span>';
       renderLeaders(); renderTabs(); renderList();
